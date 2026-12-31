@@ -1,0 +1,63 @@
+import os
+from dotenv import load_dotenv
+import mysql.connector
+
+load_dotenv()
+
+def get_connection():
+    """Create and return a new connection to the local MySQL database. """
+    return mysql.connector.connect(
+        host=os.getenv("DB_HOST", "localhost"),
+        port=int(os.getenv("DB_PORT", 3306)),
+        user=os.getenv("DB_USER", "root"),
+        password=os.getenv("DB_PASSWORD"),
+        database=os.getenv("DB_NAME", "gfm_system"),
+    )
+
+def fetch_all(query, params=None):
+    """Run a SELECT query and return rows as a list of dictionaries."""
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute(query, params or ())
+        return cursor.fetchall()
+    finally:
+        cursor.close()
+        conn.close()
+
+def execute_query(query, params=None):
+    """Run an INSERT, UPDATE, or DELETE query and comit the change."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(query, params or ())
+        conn.commit()
+        return cursor.rowcount
+    finally:
+        cursor.close()
+        conn.close()
+
+def get_students():
+    """Return all students ordered by roll number."""
+    return fetch_all("SELECT roll_no, name, gfm_id FROM students ORDER BY roll_no")
+
+
+def get_subjects():
+    """Return all subjects ordered alphabetically."""
+    return fetch_all("SELECT subject_id, subject_name, total_lectures FROM subjects ORDER BY subject_name")
+
+
+def add_subject(subject_name, total_lectures=0):
+    """Add a new subject to the subjects table."""
+    query = "INSERT INTO subjects (subject_name, total_lectures) VALUES (%s, %s)"
+    return execute_query(query, (subject_name.strip(), total_lectures))
+
+
+def mark_attendance(roll_no, subject_id, att_date, status):
+    """Insert an attendance record, or update the status if already marked for that date."""
+    query = """
+        INSERT INTO attendance (roll_no, subject_id, att_date, status)
+        VALUES (%s, %s, %s, %s)
+        ON DUPLICATE KEY UPDATE status = VALUES(status)
+    """
+    return execute_query(query, (roll_no, subject_id, att_date, status))        
