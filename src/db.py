@@ -60,4 +60,25 @@ def mark_attendance(roll_no, subject_id, att_date, status):
         VALUES (%s, %s, %s, %s)
         ON DUPLICATE KEY UPDATE status = VALUES(status)
     """
-    return execute_query(query, (roll_no, subject_id, att_date, status))        
+    return execute_query(query, (roll_no, subject_id, att_date, status))
+
+def get_attendance_summary(subject_id):
+    """Calculate present count, total logged lectures, and attendance % per student for a subject."""
+    query = """
+        SELECT
+            s.roll_no,
+            s.name,
+            COALESCE(SUM(CASE WHEN a.status = 'Present' THEN 1 ELSE 0 END), 0) AS present_days,
+            COUNT(a.att_id) AS total_days,
+            ROUND(
+                COALESCE(SUM(CASE WHEN a.status = 'Present' THEN 1 ELSE 0 END), 0) * 100.0
+                / NULLIF(COUNT(a.att_id), 0),
+                1
+            ) AS attendance_pct
+        FROM students s
+        LEFT JOIN attendance a
+            ON s.roll_no = a.roll_no AND a.subject_id = %s
+        GROUP BY s.roll_no, s.name
+        ORDER BY s.roll_no
+    """
+    return fetch_all(query, (subject_id,))       
