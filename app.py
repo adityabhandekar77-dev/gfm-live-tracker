@@ -1,196 +1,362 @@
-import streamlit as st
-import plotly.express as px
+from datetime import date, timedelta
 import pandas as pd
+import plotly.express as px
+import streamlit as st
+
 from src.db import (
-    get_students, 
-    get_subjects, 
-    add_subject, 
-    mark_attendance, 
+    get_teachers,
+    verify_teacher,
+    update_teacher_lectures,
+    get_students_by_gfm,
+    mark_attendance,
     get_attendance_summary,
-    add_assignment,
+    create_assignment_for_all,
     get_assignments,
     update_assignment,
+    get_assignment_summary,
+    save_exam_marks,
+    get_exams,
 )
-from datetime import date
 
-
-# 1. Browser tab title and layout
 st.set_page_config(page_title="GFM Live Tracker", layout="wide")
 
-st.title("GFM Live Tracking Dashboard")
-st.caption("Connected live to local MySQL ('gfm_system')")
+# 1. Load all GFMs from MySQL
+teachers = get_teachers()
+if not teachers:
+    st.error("No GFM teachers found in the database. Run sql/schema.sql first.")
+    st.stop()
 
-# Sidebar: Add a new subject
+teacher_labels = {
+    f"{t['name']} ({t['subject_name']})": t for t in teachers
+}
+
+# 2. Sidebar: Per-Teacher Login & Isolation
+logged_in_teacher = None
+
 with st.sidebar:
-    st.header("Teacher Controls")
-    with st.form("add_subject_form", clear_on_submit=True, enter_to_submit=False):
-        st.subheader("Add Subject")
-        subj_name = st.text_input("Subject Name", placeholder="e.g. Data Structures")
-        total_lec = st.number_input("Total Lectures", min_value=0, step=1, value=0)
-        submitted = st.form_submit_button("Add Subject")
+    st.header("Access Mode")
+    mode = st.radio("Select Mode", ["Student (Read-Only)", "Teacher (Edit)"])
 
-        if submitted:
-            if not subj_name.strip():
-                st.error("Please enter a subject name.")
+    if mode == "Teacher (Edit)":
+        login_label = st.selectbox("Select Your Profile", list(teacher_labels.keys()))
+        login_candidate = teacher_labels[login_label]
+        entered_pass = st.text_input("Password", type="password")
+
+        if entered_pass:
+            if verify_teacher(login_candidate["gfm_id"], entered_pass):
+                logged_in_teacher = login_candidate
+                st.success(f"Logged in as {login_candidate['name']}")
             else:
-                try:
-                    add_subject(subj_name, int(total_lec))
-                    st.success(f"Added '{subj_name.strip()}'!")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Could not add subject: {e}")                            
+                st.error("Incorrect password")
 
-# 2. Fetch live data from MySQL
-students = get_students()
-subjects = get_subjects()
+# 3. Main Header + GFM Category Switcher
+st.title("GFM Live Tracking Dashboard")
+st.caption("3-Tier Local App • MySQL (`gfm_system`) + Python + Streamlit")
 
-subject_map = {s["subject_name"]: s["subject_id"] for s in subjects}
+selected_gfm_label = st.radio(
+    "Select GFM Category",
+    list(teacher_labels.keys()),
+    horizontal=True,
+)
+current_gfm = teacher_labels[selected_gfm_label]
+gfm_id = current_gfm["gfm_id"]
 
-tab_overview, tab_attendance, tab_assignments = st.tabs(
-    ["Overview", "Attendance", "Assignments"]
+# Strict isolation: edit forms unlock ONLY for the logged-in teacher's own category
+can_edit = (logged_in_teacher is not None) and (logged_in_teacher["gfm_id"] == gfm_id)
+
+if logged_in_teacher and not can_edit:
+    st.info(
+        f"Viewing **{current_gfm['name']} ({current_gfm['subject_name']})** in Read-Only mode. "
+        f"Switch to **{logged_in_teacher['name']}** to make edits."
+    )
+
+# Sidebar control: Update Total Lectures (only when editing own category)
+if can_edit:
+    with st.sidebar:
+        st.divider()
+        st.subheader(f"{current_gfm['subject_name']} Controls")
+        with st.form("update_lectures_form", enter_to_submit=False):
+            new_total = st.number_input(
+                "Total Lectures Conducted",
+                min_value=0,
+                step=1,
+                value=int(current_gfm["total_lectures"]),
+            )
+            if st.form_submit_button("Update Lectures"):
+                update_teacher_lectures(gfm_id, int(new_total))
+                st.success(f"Updated to {int(new_total)} lectures!")
+                st.rerun()
+
+# 4. Fetch live data scoped to the selected GFM
+students = get_students_by_gfm(gfm_id)
+att_summary = get_attendance_summary(gfm_id)
+assignments = get_assignments(gfm_id)
+asgn_summary = get_assignment_summary(gfm_id)
+exams = get_exams(gfm_id)
+
+student_map = {f"{s['roll_no']} - {s['name']}": s["roll_no"] for s in students}
+
+# 5. Four Sub-Tabs for the Selected GFM
+tab_overview, tab_attendance, tab_assignments, tab_exams = st.tabs(
+    ["Overview", "Attendance", "Assignments", "Exams & Marks"]
 )
 
+# --- TAB 1: OVERVIEW ---
 with tab_overview:
-    col1, col2 = st.columns(2)
-    with col1:
-        st.subheader(f"Students ({len(students)})")
-        st.dataframe(pd.DataFrame(students), use_container_width=True, hide_index=True)
-    with col2:
-        st.subheader(f"Subjects ({len(subjects)})")
-        if subjects:
-            st.dataframe(pd.DataFrame(subjects), use_container_width=True, hide_index=True)
-        else:
-            st.info("No subjects added yet.")
-
-with tab_attendance:
-
-    st.divider()
-    st.subheader("Mark Attendance")
-
-    if not subjects:
-        st.warning("Add at least one subject in the sidebar first.")
+    df_att_kpi = pd.DataFrame(att_summary)
+    if not df_att_kpi.empty and df_att_kpi["attendance_pct"].notna().any():
+        avg_att = f"{df_att_kpi['attendance_pct'].dropna().mean():.1f}%"
     else:
-        with st.form("attendance_form"):
-            c1, c2, = st.columns(2)
-            subject_map = {s["subject_name"]: s["subject_id"] for s in subjects}
-            selected_subject = c1.selectbox("Subject", list(subject_map.keys()))
-            att_date = c2.date_input("Date", value=date.today())
+        avg_att = "—"
 
-            st.write("Uncheck any absent students:")
-            statuses = {}
-            for s in students:
-                is_present = st.checkbox(
-                    f"{s['roll_no']} - {s['name']}",
-                    value=True,
-                    key=f"att_{s['roll_no']}",
-                )
-                statuses[s["roll_no"]] = "Present" if is_present else "Absent"
+    pending_count = int(asgn_summary["Pending"])
 
-            if st.form_submit_button("Save Attendance"):
-                subj_id = subject_map[selected_subject]
-                for roll_no, status in statuses.items():
-                    mark_attendance(roll_no, subj_id, att_date, status)
-                st.success(f"Saved attendance for {selected_subject} on {att_date}!")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("GFM Students", len(students), border=True)
+    m2.metric("Total Lectures", int(current_gfm["total_lectures"]), border=True)
+    m3.metric("Avg Attendance", avg_att, border=True)
+    m4.metric("Pending Work", pending_count, border=True)
 
     st.divider()
-    st.subheader("Live Attendance Analytics")
+    st.subheader(f"{current_gfm['name']} — {current_gfm['subject_name']} Roster")
 
-    if subjects:
-        chart_subject = st.selectbox(
-            "View Attendance Chart For",
-            list(subject_map.keys()),
-            key="chart_subject_select",
+    if students:
+        st.dataframe(
+            pd.DataFrame(students),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "roll_no": "Roll No",
+                "name": "Student Name",
+            },
         )
-        summary = get_attendance_summary(subject_map[chart_subject])
-        df_att = pd.DataFrame(summary)
-        df_att["attendance_pct"] = df_att["attendance_pct"].fillna(0)
+    else:
+        st.info("No students assigned to this GFM yet.")
 
-        fig = px.bar(
+# --- TAB 2: ATTENDANCE ---
+with tab_attendance:
+    if can_edit:
+        st.subheader(f"Mark Attendance — {current_gfm['subject_name']}")
+        if not students:
+            st.warning("No students assigned to this GFM.")
+        else:
+            with st.form("attendance_form"):
+                att_date = st.date_input("Lecture Date", value=date.today())
+                st.write("Uncheck any absent students:")
+
+                # 2-column compact checkbox grid
+                left_col, right_col = st.columns(2)
+                statuses = {}
+                for idx, s in enumerate(students):
+                    target_col = left_col if idx % 2 == 0 else right_col
+                    is_present = target_col.checkbox(
+                        f"{s['roll_no']} — {s['name']}",
+                        value=True,
+                        key=f"att_{gfm_id}_{s['roll_no']}",
+                    )
+                    statuses[s["roll_no"]] = "Present" if is_present else "Absent"
+
+                if st.form_submit_button("Save Attendance"):
+                    for roll_no, status in statuses.items():
+                        mark_attendance(roll_no, gfm_id, att_date, status)
+                    st.success(f"Saved attendance for {att_date}!")
+                    st.rerun()
+        st.divider()
+
+    st.subheader(f"Live Attendance Analytics — {current_gfm['subject_name']}")
+    if att_summary:
+        df_att = pd.DataFrame(att_summary)
+        df_att["attendance_pct"] = df_att["attendance_pct"].fillna(0).astype(float)
+        df_att["standing"] = df_att["attendance_pct"].apply(
+            lambda x: "On Track (>=75%)" if x >= 75 else "Below 75%"
+        )
+
+        fig_att = px.bar(
             df_att,
             x="name",
             y="attendance_pct",
+            color="standing",
             text="attendance_pct",
-            labels={"name": "Student", "attendance_pct": "Attendance (%)"},
-            title=f"{chart_subject} — Attendance %",
+            color_discrete_map={
+                "On Track (>=75%)": "#2ecc71",
+                "Below 75%": "#e74c3c",
+            },
+            labels={"name": "Student", "attendance_pct": "Attendance (%)", "standing": "Status"},
+            title=f"{current_gfm['subject_name']} — Attendance %",
             range_y=[0, 105],
         )
-        fig.add_hline(y=75, line_dash="dash", line_color="red", annotation_text="75% Minimum")
-        st.plotly_chart(fig, use_container_width=True)                            
-
-
-with tab_assignments:
-    st.subheader("Assignments")
-
-    if not subjects:
-        st.warning("Add at least one subject in the sidebar first.")
+        fig_att.add_hline(y=75, line_dash="dash", line_color="#f39c12", annotation_text="75% Minimum")
+        fig_att.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+        st.plotly_chart(fig_att, use_container_width=True)
     else:
-        student_map = {f"{s['roll_no']} - {s['name']}": s["roll_no"] for s in students}
+        st.info("No attendance data to chart yet.")
 
-        # 1. Form to add a new assignment
-        with st.form("add_assignment_form", clear_on_submit=True, enter_to_submit=False):
-            st.write("**Add New Assignment**")
-            c1, c2 = st.columns(2)
-            sel_student = c1.selectbox("Student", list(student_map.keys()))
-            sel_subject = c2.selectbox("Subject", list(subject_map.keys()))
+# --- TAB 3: ASSIGNMENTS ---
+with tab_assignments:
+    if can_edit:
+        st.subheader(f"Create New Assignment — {current_gfm['subject_name']}")
+        with st.form("create_assignment_form", clear_on_submit=True, enter_to_submit=False):
+            title = st.text_input("Assignment Title", placeholder="e.g. Normalization Lab")
+            d1, d2 = st.columns(2)
+            assigned_date = d1.date_input("Assigned Date (Start)", value=date.today())
+            due_date = d2.date_input("Deadline (Due Date)", value=date.today() + timedelta(days=7))
 
-            c3, c4, c5 = st.columns([2, 1, 1])
-            title = c3.text_input("Assignment Title", placeholder="e.g. ER Diagram Lab")
-            status = c4.selectbox("Status", ["Pending", "Submitted"])
-            marks = c5.number_input("Marks", min_value=0, step=1, value=0)
-
-            if st.form_submit_button("Save Assignment"):
+            if st.form_submit_button("Assign to All Students"):
                 if not title.strip():
                     st.error("Please enter an assignment title.")
+                elif due_date < assigned_date:
+                    st.error("Deadline cannot be earlier than the assigned date.")
                 else:
-                    add_assignment(
-                        student_map[sel_student],
-                        subject_map[sel_subject],
-                        title,
-                        status,
-                        int(marks),
-                    )
-                    st.success(f"Saved '{title.strip()}' for {sel_student}!")
+                    create_assignment_for_all(gfm_id, title, assigned_date, due_date)
+                    st.success(f"Assigned '{title.strip()}' to all {len(students)} students!")
                     st.rerun()
-
         st.divider()
 
-        # 2. Live table with subject filter
-        filter_options = ["All Subjects"] + list(subject_map.keys())
-        chosen_filter = st.selectbox("Filter by Subject", filter_options)
-        filter_id = None if chosen_filter == "All Subjects" else subject_map[chosen_filter]
+    st.subheader(f"Assignments — {current_gfm['subject_name']}")
+    if assignments:
+        # Dropdown to pick an assignment instead of typing
+        unique_titles = sorted(list({a["title"] for a in assignments}))
+        selected_title = st.selectbox("Select Assignment", ["All Assignments"] + unique_titles)
 
-        assignments = get_assignments(filter_id)
-        if assignments:
-            st.dataframe(pd.DataFrame(assignments), use_container_width=True, hide_index=True)
+        filtered_assignments = (
+            assignments
+            if selected_title == "All Assignments"
+            else [a for a in assignments if a["title"] == selected_title]
+        )
+
+        st.dataframe(
+            pd.DataFrame(filtered_assignments),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "assign_id": None,
+                "roll_no": "Roll No",
+                "student_name": "Student",
+                "title": "Assignment",
+                "assigned_date": "Assigned",
+                "due_date": "Deadline",
+                "status": "Status",
+                "marks": "Marks",
+            },
+        )
+
+        if can_edit:
             st.divider()
-            st.write("**Update Assignment Status / Marks**")
-
+            st.write("**Update Student Submission & Marks**")
             assign_map = {
-                f"#{a['assign_id']} | {a['roll_no']} ({a['student_name']}) - {a['title']} [{a['status']}]": a
-                for a in assignments
+                f"{a['roll_no']} ({a['student_name']}) — {a['title']} [{a['status']}]": a
+                for a in filtered_assignments
             }
-
-            selected_label = st.selectbox("Select Assignment to Update", list(assign_map.keys()))
+            selected_label = st.selectbox("Select Student Entry", list(assign_map.keys()))
             selected_row = assign_map[selected_label]
 
             with st.form("update_assignment_form", enter_to_submit=False):
                 u1, u2 = st.columns(2)
                 status_options = ["Pending", "Submitted"]
                 new_status = u1.selectbox(
-                    "New Status",
+                    "Status",
                     status_options,
                     index=status_options.index(selected_row["status"]),
                 )
                 new_marks = u2.number_input(
-                    "New Marks",
+                    "Marks",
                     min_value=0,
                     step=1,
                     value=int(selected_row["marks"]),
                 )
-
-                if st.form_submit_button("Update Assignment"):
+                if st.form_submit_button("Update"):
                     update_assignment(selected_row["assign_id"], new_status, int(new_marks))
-                    st.success(f"Updated assignment #{selected_row['assign_id']}!")
+                    st.success(f"Updated {selected_row['student_name']}!")
                     st.rerun()
-        else:
-            st.info("No assignments found for this filter.")
+
+        st.divider()
+        df_asgn_chart = pd.DataFrame(
+            {
+                "Status": ["Submitted", "Pending"],
+                "Count": [int(asgn_summary["Submitted"]), int(asgn_summary["Pending"])],
+            }
+        )
+        fig_asgn = px.bar(
+            df_asgn_chart,
+            x="Status",
+            y="Count",
+            color="Status",
+            text="Count",
+            color_discrete_map={"Submitted": "#2ecc71", "Pending": "#e74c3c"},
+            title=f"{current_gfm['subject_name']} — Submitted vs. Pending",
+        )
+        fig_asgn.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", showlegend=False)
+        st.plotly_chart(fig_asgn, use_container_width=True)
+    else:
+        st.info("No assignments logged for this GFM yet.")
+# --- TAB 4: EXAMS & MARKS ---
+with tab_exams:
+    if can_edit:
+        st.subheader(f"Log / Update Exam Marks — {current_gfm['subject_name']}")
+        with st.form("exam_form", clear_on_submit=True, enter_to_submit=False):
+            e1, e2 = st.columns(2)
+            sel_exam_student = e1.selectbox("Student", list(student_map.keys()), key="exam_student")
+            exam_type = e2.text_input("Exam Name", placeholder="e.g. Unit Test 1, Mid-Term")
+
+            e3, e4 = st.columns(2)
+            marks_scored = e3.number_input("Marks Scored", min_value=0.0, step=0.5, value=0.0)
+            max_marks = e4.number_input("Max Marks", min_value=1.0, step=1.0, value=30.0)
+
+            if st.form_submit_button("Save Exam Marks"):
+                if not exam_type.strip():
+                    st.error("Please enter an exam name.")
+                elif marks_scored > max_marks:
+                    st.error("Marks scored cannot exceed max marks.")
+                else:
+                    save_exam_marks(
+                        student_map[sel_exam_student],
+                        gfm_id,
+                        exam_type,
+                        float(marks_scored),
+                        float(max_marks),
+                    )
+                    st.success(f"Saved {exam_type.strip()} marks for {sel_exam_student}!")
+                    st.rerun()
+        st.divider()
+
+    st.subheader(f"Exam Results — {current_gfm['subject_name']}")
+    if exams:
+        df_exams = pd.DataFrame(exams)
+        exam_types = ["All Exams"] + sorted(df_exams["exam_type"].unique().tolist())
+        chosen_exam = st.selectbox("Filter by Exam", exam_types)
+
+        if chosen_exam != "All Exams":
+            df_exams = df_exams[df_exams["exam_type"] == chosen_exam]
+
+        st.dataframe(
+            df_exams,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "exam_id": None,
+                "roll_no": "Roll No",
+                "student_name": "Student",
+                "exam_type": "Exam",
+                "marks_scored": "Scored",
+                "max_marks": "Max",
+                "percentage": st.column_config.NumberColumn("Score (%)", format="%.1f%%"),
+            },
+        )
+
+        st.divider()
+        df_exams["percentage"] = df_exams["percentage"].astype(float)
+        fig_exam = px.bar(
+            df_exams,
+            x="student_name",
+            y="percentage",
+            color="exam_type",
+            barmode="group",
+            text="percentage",
+            labels={"student_name": "Student", "percentage": "Score (%)", "exam_type": "Exam"},
+            title=f"{current_gfm['subject_name']} — Exam Performance (%)",
+            range_y=[0, 105],
+        )
+        fig_exam.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+        st.plotly_chart(fig_exam, use_container_width=True)
+    else:
+        st.info("No exam marks recorded for this GFM yet.")
