@@ -86,3 +86,8 @@ INSERT INTO students (roll_no, name, gfm_id) VALUES
 ('CS09', 'Aditya Kale', 1),
 ('CS10', 'Tanvi Sawant', 1);
 
+
+
+SHOW TABLES;
+SELECT * FROM teachers;
+SELECT * FROM students;

@@ -81,4 +81,42 @@ def get_attendance_summary(subject_id):
         GROUP BY s.roll_no, s.name
         ORDER BY s.roll_no
     """
-    return fetch_all(query, (subject_id,))       
+    return fetch_all(query, (subject_id,))
+
+def add_assignment(roll_no, subject_id, title, status="Pending", marks=0):
+    """Add a new assignment record for a student."""
+    query = """
+        INSERT INTO assignments (roll_no, subject_id, title, status, marks)
+        VALUES (%s, %s, %s, %s, %s)
+    """
+    return execute_query(query, (roll_no, subject_id, title.strip(), status, marks))
+
+
+def get_assignments(subject_id=None):
+    """Fetch assignments with student and subject names, optionally filtered by subject."""
+    base_query = """
+        SELECT
+            a.assign_id,
+            a.roll_no,
+            st.name AS student_name,
+            sub.subject_name,
+            a.title,
+            a.status,
+            a.marks
+        FROM assignments a
+        JOIN students st ON a.roll_no = st.roll_no
+        JOIN subjects sub ON a.subject_id = sub.subject_id
+    """
+    if subject_id:
+        return fetch_all(base_query + " WHERE a.subject_id = %s ORDER BY a.assign_id DESC", (subject_id,))
+    return fetch_all(base_query + " ORDER BY a.assign_id DESC")
+
+
+def update_assignment(assign_id, status, marks):
+    """Update an existing assignment's status and marks."""
+    query = """
+        UPDATE assignments
+        SET status = %s, marks = %s
+        WHERE assign_id = %s
+    """
+    return execute_query(query, (status, marks, assign_id))      
